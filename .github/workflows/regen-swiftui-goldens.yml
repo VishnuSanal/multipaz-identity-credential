@@ -1,0 +1,172 @@
+name: Regenerate SwiftUI consent goldens
+
+on:
+  workflow_dispatch:
+
+jobs:
+  regen:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+    - name: Check out code
+      uses: actions/checkout@v4
+
+    - name: Select Xcode 27 or 26
+      run: |
+        XCODE_APP=$(ls -d /Applications/Xcode_27*.app /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1)
+        if [ -n "$XCODE_APP" ]; then
+          XCODE_APP=$(cd -P "$XCODE_APP" && pwd)
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+        else
+          echo "Xcode 27/26 not found, using default Xcode version"
+        fi
+        xcodebuild -version
+
+    - name: Set up JDK 21
+      uses: actions/setup-java@v4
+      with:
+        java-version: '21'
+        distribution: 'temurin'
+        cache: gradle
+
+    - name: Grant execute permission to gradlew
+      run: chmod +x gradlew
+
+    - name: Configure DeveloperConfig.xcconfig for iOS sample builds
+      run: |
+        cat << 'EOF' > samples/testapp/iosApp/DeveloperConfig.xcconfig
+        DEVELOPMENT_TEAM =
+        LOCAL_BUNDLE_ID = org.multipaz.testapp.ci
+        APP_GROUP_ID = group.org.multipaz.testapp.ci
+        SWIFT_TESTAPP_BUNDLE_ID = org.multipaz.swifttestapp.ci
+        SWIFT_TESTAPP_APP_GROUP_ID = group.org.multipaz.swifttestapp.ci
+        EOF
+
+    - name: Build SwiftTestApp (includes multipaz-swiftui)
+      timeout-minutes: 55
+      run: |
+        xcodebuild \
+          -project samples/SwiftTestApp/SwiftTestApp.xcodeproj \
+          -scheme SwiftTestApp \
+          -configuration Debug \
+          -sdk iphonesimulator \
+          -destination 'generic/platform=iOS Simulator' \
+          -derivedDataPath build/DerivedData-SwiftTestApp \
+          ARCHS=arm64 \
+          ONLY_ACTIVE_ARCH=YES \
+          CODE_SIGNING_ALLOWED=NO \
+          CODE_SIGNING_REQUIRED=NO \
+          CODE_SIGN_IDENTITY="" \
+          build
+
+    - name: Build TestApp (Compose Multiplatform iOS)
+      timeout-minutes: 55
+      run: |
+        xcodebuild \
+          -project samples/testapp/iosApp/TestApp.xcodeproj \
+          -target TestApp \
+          -configuration Debug \
+          -sdk iphonesimulator \
+          ARCHS=arm64 \
+          ONLY_ACTIVE_ARCH=YES \
+          CODE_SIGNING_ALLOWED=NO \
+          CODE_SIGNING_REQUIRED=NO \
+          CODE_SIGN_IDENTITY="" \
+          build
+
+    - name: Stop Gradle daemons before booting Simulator
+      run: ./gradlew --stop || true
+
+    - name: Boot iOS Simulator
+      timeout-minutes: 10
+      run: |
+        xcrun simctl list runtimes
+        xcrun simctl list devices available
+        SIM_UDID=$(python3 -c '
+        import json, re, subprocess, sys
+        data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+        candidates = []
+        for runtime, devices in data.get("devices", {}).items():
+            if "iOS" not in runtime:
+                continue
+            ver = tuple(int(x) for x in re.findall(r"\d+", runtime))
+            for d in devices:
+                name = d.get("name", "")
+                if d.get("isAvailable") and "iPhone" in name:
+                    nums = tuple(int(x) for x in re.findall(r"\d+", name))
+                    candidates.append((ver, "SE" not in name, nums, name, d["udid"]))
+        if not candidates:
+            sys.exit(1)
+        candidates.sort()
+        print(candidates[-1][-1])
+        ')
+        echo "Booting iOS Simulator: $SIM_UDID"
+        echo "SIM_UDID=$SIM_UDID" >> "$GITHUB_ENV"
+        xcrun simctl boot "$SIM_UDID" || true
+        xcrun simctl bootstatus "$SIM_UDID" -b
+
+    - name: Regenerate SwiftUI consent goldens
+      timeout-minutes: 10
+      run: |
+        APP_PATH="build/DerivedData-SwiftTestApp/Build/Products/Debug-iphonesimulator/SwiftTestApp.app"
+        rm -f /tmp/swiftui_consent_goldens_status.txt
+        xcrun simctl install "$SIM_UDID" "$APP_PATH"
+        xcrun simctl launch "$SIM_UDID" org.multipaz.swifttestapp.ci \
+          --generate-consent-goldens "$GITHUB_WORKSPACE"
+        for i in $(seq 1 150); do
+          if [ -f /tmp/swiftui_consent_goldens_status.txt ]; then
+            cat /tmp/swiftui_consent_goldens_status.txt
+            grep -q "^OK:" /tmp/swiftui_consent_goldens_status.txt
+            exit $?
+          fi
+          sleep 2
+        done
+        echo "Timed out waiting for SwiftUI consent golden generation."
+        exit 1
+
+    - name: Keep only the goldens that really changed
+      if: always()
+      run: |
+        brew install imagemagick
+        STAGE="$GITHUB_WORKSPACE/goldens-regenerated"
+        mkdir -p "$STAGE"
+        for f in $(git diff --name-only -- multipaz-swiftui/golden-screenshots); do
+          git show "HEAD:$f" > /tmp/opencode_up.png
+          OLD_SIZE=$(identify -format "%wx%h" /tmp/opencode_up.png)
+          NEW_SIZE=$(identify -format "%wx%h" "$f")
+          AE=0
+          KEEP=no
+          if [ "$OLD_SIZE" != "$NEW_SIZE" ]; then
+            # A different capture size is a real layout change (the new renderer's rows).
+            KEEP=yes
+          else
+            AE=$(compare -metric AE /tmp/opencode_up.png "$f" null: 2>&1 | head -1)
+            AE_NUM=$(echo "$AE" | grep -oE '^[0-9]+' || echo 0)
+            if [ "${AE_NUM:-0}" -gt 500 ]; then
+              KEEP=yes
+            fi
+          fi
+          if [ "$KEEP" = yes ]; then
+            mkdir -p "$STAGE/$(dirname "$f")"
+            cp "$f" "$STAGE/$f"
+            echo "KEEP $f (old $OLD_SIZE new $NEW_SIZE AE $AE)"
+          else
+            echo "noise, reverted in stage: $f ($OLD_SIZE -> $NEW_SIZE AE $AE)"
+          fi
+        done
+        echo "===== files kept: $(find "$STAGE" -name '*.png' | wc -l | tr -d ' ')"
+
+    - name: Shutdown iOS Simulator
+      if: always()
+      run: |
+        if [ -n "${SIM_UDID:-}" ]; then
+          xcrun simctl shutdown "$SIM_UDID" || true
+        fi
+
+    - name: Upload regenerated goldens
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: goldens-regenerated
+        path: goldens-regenerated/
+        if-no-files-found: warn
