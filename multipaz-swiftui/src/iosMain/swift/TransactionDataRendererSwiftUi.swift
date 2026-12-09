@@ -42,6 +42,10 @@ enum TransactionDataBlock {
 /// drawn together, in the place of the first of them. A type with no usable renderer never reaches
 /// here: the consent prompt refuses the request before it is shown, see
 /// `checkMissingTransactionDataRenderer()`. Renderers made for another UI toolkit are ignored.
+///
+/// A type that requires user acceptance (see `TransactionType.requiresUserAcceptance`) but has no
+/// renderer keeps the built-in rendering here; presentment then fails in the library when it
+/// generates the response, instead of silently signing a statement the holder never saw.
 func transactionDataBlocks(
     _ transactionData: [TransactionData<AnyObject>],
     repository: TransactionDataRendererRepository?
@@ -69,8 +73,9 @@ func transactionDataBlocks(
 
 extension TransactionDataRendererRepository {
     /// Adds this toolkit's renderers for the SDK's own transaction types — currently
-    /// ``PaymentTransactionRendererSwiftUi`` for `PaymentTransaction` and
-    /// ``PingTransactionRendererSwiftUi`` for `PingTransaction`.
+    /// ``PaymentTransactionRendererSwiftUi`` for `PaymentTransaction`,
+    /// ``PingTransactionRendererSwiftUi`` for `PingTransaction` and
+    /// ``makeTextAcceptanceTransactionRenderer()`` for `TextAcceptanceTransaction`.
     ///
     /// Called once, where the wallet creates its presentment source. A transaction type with no
     /// renderer in the repository is refused, so a wallet upgrading the SDK should call this to
@@ -84,6 +89,10 @@ extension TransactionDataRendererRepository {
         addRenderer(
             identifier: PingTransaction.shared.identifier,
             renderer: PingTransactionRendererSwiftUi()
+        )
+        addRenderer(
+            identifier: TextAcceptanceTransaction.shared.identifier,
+            renderer: makeTextAcceptanceTransactionRenderer()
         )
     }
 }

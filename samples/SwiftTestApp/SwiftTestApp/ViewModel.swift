@@ -9,7 +9,7 @@ import SwiftUI
 class ViewModel {
 
     var path: [Destination] = []
-    var useTransactionDataRenderers: Bool = false
+    var useTransactionDataRenderers: Bool = true
     var showRequestInDetails: Bool = false
     private let swiftTestAppTransactionDataRenderers = makeSwiftTestAppTransactionDataRenderers()
 
