@@ -1,0 +1,190 @@
+name: Regenerate SwiftUI consent goldens
+
+on:
+  workflow_dispatch:
+
+jobs:
+  regen:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+    - name: Check out code
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        fetch-tags: true
+
+    - name: Fetch tags from upstream for version computation
+      # build.gradle.kts runs `git rev-list "0.102.0.." --count` to derive the
+      # version, so the release tags must exist in the clone even when the
+      # fork does not carry them.
+      run: |
+        git fetch https://github.com/openwallet-foundation/multipaz.git --tags
+
+    - name: Select Xcode 27 or 26
+      run: |
+        XCODE_APP=$(ls -d /Applications/Xcode_27*.app /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1)
+        if [ -n "$XCODE_APP" ]; then
+          XCODE_APP=$(cd -P "$XCODE_APP" && pwd)
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+        else
+          echo "Xcode 27/26 not found, using default Xcode version"
+        fi
+        xcodebuild -version
+
+    - name: Set up JDK 21
+      uses: actions/setup-java@v4
+      with:
+        java-version: '21'
+        distribution: 'temurin'
+        cache: gradle
+
+    - name: Grant execute permission to gradlew
+      run: chmod +x gradlew
+
+    - name: Configure DeveloperConfig.xcconfig for iOS sample builds
+      run: |
+        cat << 'EOF' > samples/testapp/iosApp/DeveloperConfig.xcconfig
+        DEVELOPMENT_TEAM =
+        LOCAL_BUNDLE_ID = org.multipaz.testapp.ci
+        APP_GROUP_ID = group.org.multipaz.testapp.ci
+        SWIFT_TESTAPP_BUNDLE_ID = org.multipaz.swifttestapp.ci
+        SWIFT_TESTAPP_APP_GROUP_ID = group.org.multipaz.swifttestapp.ci
+        EOF
+
+    - name: Build SwiftTestApp (includes multipaz-swiftui)
+      timeout-minutes: 55
+      run: |
+        xcodebuild \
+          -project samples/SwiftTestApp/SwiftTestApp.xcodeproj \
+          -scheme SwiftTestApp \
+          -configuration Debug \
+          -sdk iphonesimulator \
+          -destination 'generic/platform=iOS Simulator' \
+          -derivedDataPath build/DerivedData-SwiftTestApp \
+          ARCHS=arm64 \
+          ONLY_ACTIVE_ARCH=YES \
+          CODE_SIGNING_ALLOWED=NO \
+          CODE_SIGNING_REQUIRED=NO \
+          CODE_SIGN_IDENTITY="" \
+          build
+
+    - name: Stop Gradle daemons before booting Simulator
+      run: ./gradlew --stop || true
+
+    - name: Boot iOS Simulator
+      timeout-minutes: 10
+      run: |
+        xcrun simctl list runtimes
+        xcrun simctl list devices available
+        SIM_UDID=$(python3 -c '
+        import json, re, subprocess, sys
+        data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+        candidates = []
+        for runtime, devices in data.get("devices", {}).items():
+            if "iOS" not in runtime:
+                continue
+            ver = tuple(int(x) for x in re.findall(r"\d+", runtime))
+            for d in devices:
+                name = d.get("name", "")
+                if d.get("isAvailable") and "iPhone" in name:
+                    nums = tuple(int(x) for x in re.findall(r"\d+", name))
+                    candidates.append((ver, "SE" not in name, nums, name, d["udid"]))
+        if not candidates:
+            sys.exit(1)
+        candidates.sort()
+        print(candidates[-1][-1])
+        ')
+        echo "Booting iOS Simulator: $SIM_UDID"
+        echo "SIM_UDID=$SIM_UDID" >> "$GITHUB_ENV"
+        xcrun simctl boot "$SIM_UDID" || true
+        xcrun simctl bootstatus "$SIM_UDID" -b
+
+    - name: Regenerate SwiftUI consent goldens
+      timeout-minutes: 10
+      run: |
+        APP_PATH="build/DerivedData-SwiftTestApp/Build/Products/Debug-iphonesimulator/SwiftTestApp.app"
+        rm -f /tmp/swiftui_consent_goldens_status.txt
+        xcrun simctl install "$SIM_UDID" "$APP_PATH"
+        xcrun simctl launch "$SIM_UDID" org.multipaz.swifttestapp.ci \
+          --generate-consent-goldens "$GITHUB_WORKSPACE"
+        for i in $(seq 1 150); do
+          if [ -f /tmp/swiftui_consent_goldens_status.txt ]; then
+            cat /tmp/swiftui_consent_goldens_status.txt
+            grep -q "^OK:" /tmp/swiftui_consent_goldens_status.txt
+            exit $?
+          fi
+          sleep 2
+        done
+        echo "Timed out waiting for SwiftUI consent golden generation."
+        exit 1
+
+    - name: Keep only the goldens that really changed
+      if: always()
+      run: |
+        brew install imagemagick
+        STAGE="$GITHUB_WORKSPACE/goldens-regenerated"
+        mkdir -p "$STAGE"
+        # Both modified masters and brand-new ones (a new scenario's captures are untracked,
+        # and `git diff --name-only` does not list those).
+        FILES=$( { git diff --name-only -- multipaz-swiftui/golden-screenshots; \
+                   git ls-files --others --exclude-standard -- multipaz-swiftui/golden-screenshots; } \
+                   | sort -u )
+        for f in $FILES; do
+          OLD_SIZE=""
+          if git cat-file -e "HEAD:$f" 2>/dev/null; then
+            git show "HEAD:$f" > /tmp/golden_up.png
+            OLD_SIZE=$(identify -format "%wx%h" /tmp/golden_up.png)
+          fi
+          NEW_SIZE=$(identify -format "%wx%h" "$f")
+          AE=0
+          LIMIT=0
+          KEEP=no
+          if [ -z "$OLD_SIZE" ]; then
+            # Not in HEAD: a new scenario's goldens are always kept.
+            KEEP=yes
+          elif [ "$OLD_SIZE" != "$NEW_SIZE" ]; then
+            # A different capture size is a real layout change (the new renderer's rows).
+            KEEP=yes
+          else
+            # Compare with the same tolerance the Compose golden check uses (2/255 per
+            # channel — 1% is about that — and at most 0.1% of pixels differing): the
+            # simulator's font antialiasing and 8-bit vs 16-bit encoding differ by a few
+            # LSBs on most antialiased edges, which an exact per-pixel count reports as
+            # tens of thousands of "changed" pixels even for an untouched screen.
+            W=$(identify -format "%w" /tmp/golden_up.png)
+            H=$(identify -format "%h" /tmp/golden_up.png)
+            TOTAL=$((W * H))
+            LIMIT=$((TOTAL / 1000))
+            AE=$(compare -metric AE -fuzz 1% /tmp/golden_up.png "$f" null: 2>&1 | head -1)
+            AE_NUM=$(echo "$AE" | grep -oE '^[0-9]+' || echo 0)
+            if [ "${AE_NUM:-0}" -gt "$LIMIT" ]; then
+              KEEP=yes
+            fi
+          fi
+          if [ "$KEEP" = yes ]; then
+            mkdir -p "$STAGE/$(dirname "$f")"
+            cp "$f" "$STAGE/$f"
+            echo "KEEP $f (old $OLD_SIZE new $NEW_SIZE AE $AE limit $LIMIT)"
+          else
+            echo "noise, excluded: $f ($OLD_SIZE -> $NEW_SIZE AE $AE limit $LIMIT)"
+          fi
+        done
+        echo "===== files kept: $(find "$STAGE" -name '*.png' | wc -l | tr -d ' ')"
+        echo "If unrelated screens show up here, the simulator runtime drifted from the one the"
+        echo "masters were generated with: only take the files this PR is supposed to change."
+
+    - name: Shutdown iOS Simulator
+      if: always()
+      run: |
+        if [ -n "${SIM_UDID:-}" ]; then
+          xcrun simctl shutdown "$SIM_UDID" || true
+        fi
+
+    - name: Upload regenerated goldens
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: goldens-regenerated
+        path: goldens-regenerated/
+        if-no-files-found: warn
